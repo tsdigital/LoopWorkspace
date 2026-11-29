@@ -1,0 +1,436 @@
+diff --git a/Loop/Loop/Managers/LoopAppManager.swift b/Loop/Loop/Managers/LoopAppManager.swift
+index efe8d2a..a527f42 100644
+--- a/Loop/Loop/Managers/LoopAppManager.swift
++++ b/Loop/Loop/Managers/LoopAppManager.swift
+@@ -75,6 +75,7 @@ class LoopAppManager: NSObject {
+     private var alertManager: AlertManager!
+     private var trustedTimeChecker: TrustedTimeChecker!
+     private var deviceDataManager: DeviceDataManager!
++    private var outsideMealConfirmationManager: OutsideMealConfirmationManager?
+     private var onboardingManager: OnboardingManager!
+     private var alertPermissionsChecker: AlertPermissionsChecker!
+     private var supportManager: SupportManager!
+@@ -254,6 +255,8 @@ class LoopAppManager: NSObject {
+ 
+         deviceDataManager.onboardingManager = onboardingManager
+ 
++        outsideMealConfirmationManager = OutsideMealConfirmationManager(healthStore: deviceDataManager.healthStore)
++
+         // Analytics: user properties
+         analyticsServicesManager.identifyAppName(Bundle.main.bundleDisplayName)
+ 
+@@ -342,6 +345,9 @@ class LoopAppManager: NSObject {
+ 
+         alertManager.playbackAlertsFromPersistence()
+ 
++        // Started after onboarding so the Apple Health permission prompt does not interrupt it
++        outsideMealConfirmationManager?.start()
++
+         if let rootViewController = rootViewController {
+             DevelopmentBranchAlerter.alertIfNeeded(viewControllerToPresentFrom: rootViewController)
+         }
+@@ -556,6 +562,11 @@ extension LoopAppManager: DeviceOrientationController {
+ 
+ extension LoopAppManager: UNUserNotificationCenterDelegate {
+     func userNotificationCenter(_ center: UNUserNotificationCenter, willPresent notification: UNNotification, withCompletionHandler completionHandler: @escaping (UNNotificationPresentationOptions) -> Void) {
++        if OutsideMealConfirmationManager.isOutsideMealNotification(notification) {
++            completionHandler([.badge, .sound, .list, .banner])
++            return
++        }
++
+         switch notification.request.identifier {
+         // TODO: Until these notifications are converted to use the new alert system, they shall still show in the foreground
+         case LoopNotificationCategory.bolusFailure.rawValue,
+@@ -598,7 +609,20 @@ extension LoopAppManager: UNUserNotificationCenterDelegate {
+                let managerIdentifier = userInfo[LoopNotificationUserInfoKey.managerIDForAlert.rawValue] as? String {
+                 alertManager?.acknowledgeAlert(identifier: Alert.Identifier(managerIdentifier: managerIdentifier, alertIdentifier: alertIdentifier))
+             }
++        case UNNotificationDismissActionIdentifier:
++            if OutsideMealConfirmationManager.isOutsideMealNotification(response.notification) {
++                outsideMealConfirmationManager?.markReviewed(response.notification)
++            }
+         case UNNotificationDefaultActionIdentifier:
++            if OutsideMealConfirmationManager.isOutsideMealNotification(response.notification) {
++                // Opens the carb entry screen pre-filled; nothing is added to Loop unless the user saves it
++                outsideMealConfirmationManager?.markReviewed(response.notification)
++                if let carbActivity = OutsideMealConfirmationManager.carbEntryActivity(for: response.notification) {
++                    rootViewController?.restoreUserActivityState(carbActivity)
++                }
++                break
++            }
++
+             guard response.notification.request.identifier == LoopNotificationCategory.missedMeal.rawValue else {
+                 break
+             }
+diff --git a/Loop/Loop/Managers/Missed Meal Detection/MealDetectionManager.swift b/Loop/Loop/Managers/Missed Meal Detection/MealDetectionManager.swift
+index a3922a8..44ce288 100644
+--- a/Loop/Loop/Managers/Missed Meal Detection/MealDetectionManager.swift	
++++ b/Loop/Loop/Managers/Missed Meal Detection/MealDetectionManager.swift	
+@@ -9,6 +9,7 @@
+ import Foundation
+ import HealthKit
+ import OSLog
++import UserNotifications
+ import LoopCore
+ import LoopKit
+ 
+@@ -313,3 +314,340 @@ fileprivate extension BidirectionalCollection where Element: GlucoseSampleValue,
+         return containsCalibrations() || filter({ $0.wasUserEntered }).count != 0
+     }
+ }
++
++// MARK: - Outside Meal Confirmation
++
++/// Watches Apple Health for carb entries written by other apps (for example MyFitnessPal)
++/// and asks the user to confirm each meal before Loop uses it.
++///
++/// Outside carbs are never added to Loop automatically. Each new meal produces a notification;
++/// tapping it opens the normal carb entry screen pre-filled with the meal's carbs, time and name,
++/// and only an entry the user saves there affects dosing.
++///
++/// Meals are grouped by source app and start time, so an app that writes one sample per food
++/// item produces one notification per meal. Once a meal has been reviewed, later rewrites of the
++/// same meal do not notify again; only carbs added on top of it do.
++final class OutsideMealConfirmationManager {
++
++    static let notificationCategory = "OutsideMealConfirmation"
++    private static let notificationIdentifierPrefix = "OutsideMealConfirmation."
++
++    private enum UserInfoKey: String {
++        case mealKey = "outsideMealKey"
++        case startDate = "outsideMealStartDate"
++        case grams = "outsideMealGrams"
++        case foodType = "outsideMealFoodType"
++    }
++
++    /// Wait at least this long before notifying, so several samples written for the same meal coalesce into one notification
++    static let coalescingDelay = TimeInterval(minutes: 1)
++
++    /// Meals that started longer ago than this are ignored and forgotten
++    static let maxMealAge = TimeInterval(hours: 6)
++
++    /// Changes smaller than this (in grams) do not produce a notification
++    static let minimumGrams: Double = 1
++
++    private struct TrackedMeal: Codable {
++        var sourceName: String
++        var startDate: Date
++        /// Grams per HealthKit sample UUID (as a string)
++        var samples: [String: Double]
++        var foodTypes: [String]
++        /// Grams the user has already reviewed (confirmed or dismissed)
++        var reviewedGrams: Double
++
++        var totalGrams: Double { samples.values.reduce(0, +) }
++        var unreviewedGrams: Double { totalGrams - reviewedGrams }
++    }
++
++    private struct State: Codable {
++        var anchorData: Data?
++        var meals: [String: TrackedMeal] = [:]
++    }
++
++    private static let stateDefaultsKey = "com.loopkit.Loop.OutsideMealConfirmationState"
++
++    private let healthStore: HKHealthStore
++    private let carbType = HKQuantityType.quantityType(forIdentifier: .dietaryCarbohydrates)!
++    private let defaults: UserDefaults
++    private let queue = DispatchQueue(label: "com.loopkit.Loop.OutsideMealConfirmationManager")
++    private let log = DiagnosticLog(category: "OutsideMealConfirmationManager")
++
++    private var observerQuery: HKObserverQuery?
++    private var state: State
++
++    init(healthStore: HKHealthStore, defaults: UserDefaults = .standard) {
++        self.healthStore = healthStore
++        self.defaults = defaults
++
++        if let data = defaults.data(forKey: Self.stateDefaultsKey),
++           let state = try? JSONDecoder().decode(State.self, from: data)
++        {
++            self.state = state
++        } else {
++            self.state = State()
++        }
++    }
++
++    /// Requests read access to carbs (Loop does not ask for it by default) and starts watching Apple Health
++    func start() {
++        // If Loop is built to import outside carbs directly, they are already counted; confirming them would double count
++        guard !FeatureFlags.observeHealthKitCarbSamplesFromOtherApps else {
++            log.default("Not starting: outside carbs are imported automatically by this build")
++            return
++        }
++        guard HKHealthStore.isHealthDataAvailable() else {
++            return
++        }
++
++        healthStore.requestAuthorization(toShare: nil, read: [carbType]) { [weak self] _, error in
++            guard let self else { return }
++            if let error {
++                self.log.error("HealthKit authorization failed: %{public}@", String(describing: error))
++            }
++            // Start regardless: if read access was denied, queries simply return no samples
++            self.queue.async {
++                self.startObserving()
++            }
++        }
++    }
++
++    // MARK: Notifications
++
++    static func isOutsideMealNotification(_ notification: UNNotification) -> Bool {
++        return notification.request.identifier.hasPrefix(notificationIdentifierPrefix)
++    }
++
++    /// A carb entry activity pre-filled from an outside meal notification
++    static func carbEntryActivity(for notification: UNNotification) -> NSUserActivity? {
++        let userInfo = notification.request.content.userInfo
++        guard
++            let startDate = userInfo[UserInfoKey.startDate.rawValue] as? Date,
++            let grams = userInfo[UserInfoKey.grams.rawValue] as? Double
++        else {
++            return nil
++        }
++
++        let entry = NewCarbEntry(
++            // The carb entry screen restores its time from `date`
++            date: startDate,
++            quantity: HKQuantity(unit: .gram(), doubleValue: grams),
++            startDate: startDate,
++            foodType: userInfo[UserInfoKey.foodType.rawValue] as? String,
++            // Left unset so the user picks an absorption speed
++            absorptionTime: nil
++        )
++        let activity = NSUserActivity.forNewCarbEntry()
++        activity.update(from: entry)
++        return activity
++    }
++
++    /// Records that the user tapped or dismissed an outside meal notification, so the same carbs are not offered again
++    func markReviewed(_ notification: UNNotification) {
++        let userInfo = notification.request.content.userInfo
++        guard
++            let key = userInfo[UserInfoKey.mealKey.rawValue] as? String,
++            let grams = userInfo[UserInfoKey.grams.rawValue] as? Double
++        else {
++            return
++        }
++
++        queue.async {
++            guard var meal = self.state.meals[key] else { return }
++            meal.reviewedGrams += grams
++            self.state.meals[key] = meal
++            self.saveState()
++        }
++    }
++
++    // MARK: HealthKit
++
++    private func startObserving() {
++        dispatchPrecondition(condition: .onQueue(queue))
++        guard observerQuery == nil else { return }
++
++        let query = HKObserverQuery(sampleType: carbType, predicate: nil) { [weak self] _, completionHandler, error in
++            guard let self else {
++                completionHandler()
++                return
++            }
++            if let error {
++                self.log.error("Observer query failed: %{public}@", String(describing: error))
++                completionHandler()
++                return
++            }
++            self.queue.async {
++                self.fetchChanges(completion: completionHandler)
++            }
++        }
++        observerQuery = query
++        healthStore.execute(query)
++
++        healthStore.enableBackgroundDelivery(for: carbType, frequency: .immediate) { [weak self] _, error in
++            if let error {
++                self?.log.error("Unable to enable background delivery: %{public}@", String(describing: error))
++            }
++        }
++    }
++
++    private func fetchChanges(completion: @escaping () -> Void) {
++        dispatchPrecondition(condition: .onQueue(queue))
++
++        let anchor = state.anchorData.flatMap {
++            try? NSKeyedUnarchiver.unarchivedObject(ofClass: HKQueryAnchor.self, from: $0)
++        }
++        let isFirstRun = anchor == nil
++        // The first run would otherwise return the whole carb history
++        let predicate = isFirstRun ? HKQuery.predicateForSamples(withStart: Date().addingTimeInterval(-Self.maxMealAge), end: nil) : nil
++
++        let query = HKAnchoredObjectQuery(type: carbType, predicate: predicate, anchor: anchor, limit: HKObjectQueryNoLimit) { [weak self] _, samples, deletedObjects, newAnchor, error in
++            guard let self else {
++                completion()
++                return
++            }
++            self.queue.async {
++                defer { completion() }
++
++                if let error {
++                    self.log.error("Anchored query failed: %{public}@", String(describing: error))
++                    return
++                }
++
++                self.process(
++                    samples: samples?.compactMap { $0 as? HKQuantitySample } ?? [],
++                    deletedObjects: deletedObjects ?? [],
++                    // Meals logged before this feature started are treated as already reviewed
++                    markAsReviewed: isFirstRun
++                )
++
++                if let newAnchor, let data = try? NSKeyedArchiver.archivedData(withRootObject: newAnchor, requiringSecureCoding: true) {
++                    self.state.anchorData = data
++                }
++                self.saveState()
++            }
++        }
++        healthStore.execute(query)
++    }
++
++    private func process(samples: [HKQuantitySample], deletedObjects: [HKDeletedObject], markAsReviewed: Bool) {
++        dispatchPrecondition(condition: .onQueue(queue))
++
++        var changedKeys = Set<String>()
++
++        let deletedIDs = Set(deletedObjects.map { $0.uuid.uuidString })
++        if !deletedIDs.isEmpty {
++            for (key, var meal) in state.meals {
++                let countBefore = meal.samples.count
++                meal.samples = meal.samples.filter { !deletedIDs.contains($0.key) }
++                if meal.samples.count != countBefore {
++                    state.meals[key] = meal
++                    changedKeys.insert(key)
++                }
++            }
++        }
++
++        let cutoff = Date().addingTimeInterval(-Self.maxMealAge)
++        for sample in samples where isOutsideMeal(sample) && sample.startDate >= cutoff {
++            let source = sample.sourceRevision.source
++            let key = "\(source.bundleIdentifier)|\(Int(sample.startDate.timeIntervalSince1970))"
++            var meal = state.meals[key] ?? TrackedMeal(sourceName: source.name, startDate: sample.startDate, samples: [:], foodTypes: [], reviewedGrams: 0)
++            meal.samples[sample.uuid.uuidString] = sample.quantity.doubleValue(for: .gram())
++            if let foodType = sample.foodType, !foodType.isEmpty, !meal.foodTypes.contains(foodType) {
++                meal.foodTypes.append(foodType)
++            }
++            state.meals[key] = meal
++            changedKeys.insert(key)
++        }
++
++        for key in changedKeys {
++            guard var meal = state.meals[key] else { continue }
++            if markAsReviewed {
++                meal.reviewedGrams = meal.totalGrams
++                state.meals[key] = meal
++            }
++            if meal.unreviewedGrams >= Self.minimumGrams {
++                scheduleNotification(for: meal, key: key)
++            } else {
++                // Deleted, rewritten with the same amount, or already reviewed
++                removeNotification(for: key)
++            }
++        }
++
++        for (key, meal) in state.meals where meal.startDate < cutoff {
++            state.meals[key] = nil
++            removeNotification(for: key)
++        }
++    }
++
++    private func isOutsideMeal(_ sample: HKQuantitySample) -> Bool {
++        if sample.sourceRevision.source == HKSource.default() {
++            return false  // Written by this Loop
++        }
++        if let metadata = sample.metadata,
++           metadata.keys.contains(where: { $0.hasPrefix("com.loopkit") || $0.hasPrefix("com.loudnate") })
++        {
++            return false  // Written by another LoopKit-based app
++        }
++        return true
++    }
++
++    private func scheduleNotification(for meal: TrackedMeal, key: String) {
++        let grams = meal.unreviewedGrams.rounded()
++        let isAddition = meal.reviewedGrams > 0
++        let mealName = meal.foodTypes.isEmpty ? nil : String(meal.foodTypes.joined(separator: ", ").prefix(40))
++
++        let gramsString = NumberFormatter.localizedString(from: NSNumber(value: grams), number: .decimal)
++        let timeString = DateFormatter.localizedString(from: meal.startDate, dateStyle: .none, timeStyle: .short)
++
++        let content = UNMutableNotificationContent()
++        if isAddition {
++            content.title = String(format: NSLocalizedString("%1$@: %2$@ g more carbs", comment: "Title of a notification for carbs added to an already reviewed meal from another app (1: app name, 2: grams)"), meal.sourceName, gramsString)
++        } else {
++            content.title = String(format: NSLocalizedString("%1$@: %2$@ g carbs", comment: "Title of a notification for a meal from another app (1: app name, 2: grams)"), meal.sourceName, gramsString)
++        }
++        let mealDescription = mealName.map { String(format: NSLocalizedString("%1$@ at %2$@.", comment: "Describes a meal from another app (1: meal name, 2: time)"), $0, timeString) }
++            ?? String(format: NSLocalizedString("Meal at %1$@.", comment: "Describes a meal from another app with no name (1: time)"), timeString)
++        content.body = mealDescription + " " + NSLocalizedString("Not added to Loop yet. Tap to review and add it.", comment: "Body of a notification for a meal from another app")
++        content.sound = .default
++        content.categoryIdentifier = Self.notificationCategory
++
++        var userInfo: [String: Any] = [
++            UserInfoKey.mealKey.rawValue: key,
++            UserInfoKey.startDate.rawValue: meal.startDate,
++            UserInfoKey.grams.rawValue: grams,
++        ]
++        if let mealName {
++            userInfo[UserInfoKey.foodType.rawValue] = mealName
++        }
++        content.userInfo = userInfo
++
++        // A meal logged ahead of time is offered when it starts
++        let delay = max(Self.coalescingDelay, meal.startDate.timeIntervalSinceNow)
++        let request = UNNotificationRequest(
++            // One identifier per meal, so an update replaces the earlier notification
++            identifier: Self.notificationIdentifierPrefix + key,
++            content: content,
++            trigger: UNTimeIntervalNotificationTrigger(timeInterval: delay, repeats: false)
++        )
++        UNUserNotificationCenter.current().add(request) { [weak self] error in
++            if let error {
++                self?.log.error("Unable to schedule notification: %{public}@", String(describing: error))
++            }
++        }
++    }
++
++    private func removeNotification(for key: String) {
++        let identifier = Self.notificationIdentifierPrefix + key
++        let center = UNUserNotificationCenter.current()
++        center.removePendingNotificationRequests(withIdentifiers: [identifier])
++        center.removeDeliveredNotifications(withIdentifiers: [identifier])
++    }
++
++    private func saveState() {
++        dispatchPrecondition(condition: .onQueue(queue))
++        if let data = try? JSONEncoder().encode(state) {
++            defaults.set(data, forKey: Self.stateDefaultsKey)
++        }
++    }
++}
+diff --git a/Loop/Loop/Managers/NotificationManager.swift b/Loop/Loop/Managers/NotificationManager.swift
+index 996d147..f1329a0 100644
+--- a/Loop/Loop/Managers/NotificationManager.swift
++++ b/Loop/Loop/Managers/NotificationManager.swift
+@@ -49,6 +49,14 @@ extension NotificationManager {
+             options: .customDismissAction
+         ))
+ 
++        // Dismiss action is reported so a dismissed outside meal is not offered again
++        categories.append(UNNotificationCategory(
++            identifier: OutsideMealConfirmationManager.notificationCategory,
++            actions: [],
++            intentIdentifiers: [],
++            options: .customDismissAction
++        ))
++
+         return Set(categories)
+     }
+ 
